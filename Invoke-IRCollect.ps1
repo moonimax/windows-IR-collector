@@ -39,16 +39,17 @@ $script:ModulePlan = @(
     @{ Key = '20_EventAutorun'; ItemId = 'FR-04'; Entry = 'Invoke-IRModule' }
     @{ Key = '21_NtfsRegistry'; ItemId = 'FR-05'; Entry = 'Invoke-IRModule' }
     @{ Key = '22_Activity'; ItemId = 'FR-06'; Entry = 'Invoke-IRModule' }
-    @{ Key = '80_Report'; ItemId = ''; Entry = 'Invoke-IRModule' }
+    @{ Key = '80_Report'; ItemId = 'TR-04'; Entry = 'Invoke-IRModule'; WarnOnly = $true }
 )
 
-# 목적: 모듈 단위 결과(꺼짐·미구현·예외)를 collection_log에 한 행 남긴다. ItemId가 없으면(80_Report) Warning만.
+# 목적: 모듈 단위 결과(꺼짐·미구현·예외)를 collection_log에 한 행 남긴다.
+#       WarnOnly 모듈(80_Report)은 수집 결과에 영향이 없으므로 Reason 앞에 'WARNING: '을 붙여 기록하고 콘솔에도 Warning을 남긴다.
 # 입력: 모듈 계획 항목, 시작 시각, 상태, 사유. 출력: 없음.
 function Write-IRModuleLog {
     param([hashtable]$Module, [string]$Start, [string]$Status, [string]$Reason)
-    if (-not $Module.ItemId) {
+    if ($Module.WarnOnly) {
+        $Reason = 'WARNING: ' + $Reason
         Write-Warning ('{0}: {1} {2}' -f $Module.Key, $Status, $Reason)
-        return
     }
     try {
         Write-IRCollectionLog -ItemId $Module.ItemId -ItemName ('module_' + $Module.Key) -Source ('modules\' + $Module.Key + '.ps1') `

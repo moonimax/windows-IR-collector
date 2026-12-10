@@ -73,5 +73,7 @@
 ## Git
 
 - `main`에 직접 커밋하지 않는다. 작업 브랜치: `feature/<번호>-<이름>` (예: `feature/20-event-autorun`)
-- 커밋 메시지: `[FR-04] services 수집 추가`처럼 명세서 항목 번호를 앞에 붙인다.
+- 작업 브랜치 예외: 여러 모듈에 걸친 수정은 `fix/<이름>`, `docs/<이름>`도 쓴다.
+- 커밋 메시지: Conventional Commits 접두사(`feat`, `fix`, `docs`, `refactor`, `test`, `chore`)를 쓴다. 명세서 항목 번호는 범위로 붙인다.
+  - 예: `feat(FR-04): services 수집 추가`, `fix(main): 80_Report 실패를 collection_log에 WARNING으로 기록`, `docs: 출력 구조 문서 보완`
 - 수집 결과, 도구 바이너리, 메모리 이미지는 커밋하지 않는다.
