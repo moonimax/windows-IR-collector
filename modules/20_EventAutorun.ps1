@@ -13,14 +13,8 @@
 function Invoke-EAWevtutil {
     param([string[]]$ArgumentList)
     $exe = Join-Path $env:SystemRoot 'System32\wevtutil.exe'
-    # Desktop 5.1 wraps redirected native stderr as ErrorRecords. Preserve the exit code
-    # for absent/disabled channels instead of letting the caller's Stop abort all channels.
-    $ErrorActionPreference = 'Continue'
-    try {
-        $lines = & $exe @ArgumentList 2>&1 | ForEach-Object { [string]$_ }
-        return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = (@($lines) -join "`n").Trim() }
-    }
-    catch { return [pscustomobject]@{ ExitCode = -1; Output = $_.Exception.Message } }
+    $lines = & $exe @ArgumentList 2>&1 | ForEach-Object { [string]$_ }
+    return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = (@($lines) -join "`n").Trim() }
 }
 
 # 목적: wevtutil 종료 코드를 항목 상태와 사유 코드로 바꾼다.
@@ -122,21 +116,6 @@ function Get-EAEvtxFileName {
 function Invoke-EAEvtxCollection {
     param([pscustomobject]$Context)
     $channels = @($Context.Config.EventChannels)
-    if ($Context.Config.PSObject.Properties['ConditionalEventChannels']) {
-        foreach ($conditional in @($Context.Config.ConditionalEventChannels)) {
-            $start = Get-IRUtcNow
-            try {
-                $service = Get-Service -Name $conditional.Service -ErrorAction Stop
-                if ($service) { $channels += [string]$conditional.Channel }
-            }
-            catch {
-                $status = if ($_.FullyQualifiedErrorId -like 'NoServiceFoundForGivenName*') { 'UNSUPPORTED' } else { 'FAILED' }
-                $reason = if ($status -eq 'UNSUPPORTED') { 'NotSupported: optional role service not installed: ' + $conditional.Service } else { $_.Exception.Message }
-                Write-IRCollectionLog -ItemId 'FR-04' -ItemName ([string]$conditional.Channel) -Source ([string]$conditional.Channel) -StartTime_UTC $start -EndTime_UTC (Get-IRUtcNow) -Status $status -RecordCount 0 -Reason $reason
-            }
-        }
-    }
-    $channels = @($channels | Select-Object -Unique)
     $dir = New-IROutputDirectory -RelativePath '20_event_autorun\evtx'
 
     foreach ($ch in $channels) {
