@@ -19,7 +19,7 @@ $script:TargetUserLogged = $false
 $script:CommonColumns = @('ObservedTime_UTC', 'ErrorReason')
 $script:ErrorCodes = @('Restricted', 'AccessDenied', 'NotFound', 'SidNotResolved', 'QueryFailed', 'TargetAbsent', 'NotSupported')
 $script:ItemErrorCodes = @('AccessDenied', 'QueryFailed', 'TargetAbsent', 'NotSupported')
-$script:CollectRequiredKeys = @('Volumes', 'Users', 'Browsers', 'EventChannels', 'RecycleBin', 'ZoneIdentifier', 'PowerShellHistory', 'SetupApi', 'RegistryValues', 'Modules')
+$script:CollectRequiredKeys = @('Volumes', 'Users', 'Browsers', 'EventChannels', 'RecycleBin', 'ZoneIdentifier', 'PowerShellHistory', 'SetupApi', 'Modules')
 $script:Invariant = [Globalization.CultureInfo]::InvariantCulture
 
 #region 설정·컨텍스트
@@ -38,7 +38,8 @@ function Get-IRConfig {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][ValidateSet('Collect', 'Tools')][string]$Name,
-        [Parameter(Mandatory = $true)][string]$RepoRoot
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [Alias('Profile')][ValidateSet('Default', 'PC', 'DC')][string]$CollectionProfile = 'Default'
     )
     $fileName = if ($Name -eq 'Collect') { 'collect.json' } else { 'tools.json' }
     $path = Join-Path (Join-Path $RepoRoot 'config') $fileName
@@ -58,7 +59,31 @@ function Get-IRConfig {
     else {
         if (-not $config.PSObject.Properties['Tools']) { throw 'tools.json에 Tools 배열이 없습니다.' }
     }
+    if ($Name -eq 'Collect' -and $CollectionProfile -ne 'Default') {
+        $profilePath = Join-Path (Join-Path $RepoRoot 'config') ('collect-{0}.json' -f $CollectionProfile.ToLowerInvariant())
+        $overlay = [IO.File]::ReadAllText($profilePath, [Text.Encoding]::UTF8) | ConvertFrom-Json -ErrorAction Stop
+        $config = Merge-IRConfig -Base $config -Overlay $overlay
+    }
     return $config
+}
+
+# Purpose: recursively merge object settings; event channels/requirements are additive, other arrays replace.
+function Merge-IRConfig {
+    param([object]$Base, [object]$Overlay)
+    foreach ($property in $Overlay.PSObject.Properties) {
+        $existing = $Base.PSObject.Properties[$property.Name]
+        if ($existing -and $property.Name -eq 'EvidenceConditions') {
+            $existing.Value = @($existing.Value) + @($property.Value)
+        }
+        elseif ($existing -and $property.Name -in 'EventChannels', 'RequiredEvidence') {
+            $existing.Value = @(@($existing.Value) + @($property.Value) | Select-Object -Unique)
+        }
+        elseif ($existing -and $existing.Value -is [pscustomobject] -and $property.Value -is [pscustomobject]) {
+            $existing.Value = Merge-IRConfig -Base $existing.Value -Overlay $property.Value
+        }
+        else { $Base | Add-Member -MemberType NoteProperty -Name $property.Name -Value $property.Value -Force }
+    }
+    return $Base
 }
 
 <#
@@ -79,7 +104,11 @@ function New-IRContext {
     param(
         [Parameter(Mandatory = $true)][string]$OutputPath,
         [Parameter(Mandatory = $true)][string]$CaseId,
-        [Parameter(Mandatory = $true)][string]$RepoRoot
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [string]$Operator = '',
+        [Alias('Profile')][ValidateSet('Default', 'PC', 'DC')][string]$CollectionProfile = 'Default',
+        [object]$Config,
+        [object]$Precheck
     )
     if (-not [IO.Path]::IsPathRooted($OutputPath)) { throw "OutputPath는 전체 경로여야 합니다: $OutputPath" }
     if (-not (Test-Path -LiteralPath $OutputPath -PathType Container)) { throw "OutputPath가 없습니다: $OutputPath" }
@@ -87,7 +116,7 @@ function New-IRContext {
         throw "CaseId에 파일명으로 쓸 수 없는 문자가 있습니다: $CaseId"
     }
 
-    $collect = Get-IRConfig -Name Collect -RepoRoot $RepoRoot
+    $collect = if ($Config) { $Config } else { Get-IRConfig -Name Collect -RepoRoot $RepoRoot -Profile $CollectionProfile }
     $tools = Get-IRConfig -Name Tools -RepoRoot $RepoRoot
 
     $start = [DateTime]::UtcNow
@@ -99,6 +128,14 @@ function New-IRContext {
     [void][IO.Directory]::CreateDirectory($outputRoot)
 
     $runId = '{0}_{1}' -f $start.ToString('yyyyMMdd_HHmmss', $script:Invariant), ([guid]::NewGuid().ToString('N').Substring(0, 8))
+    # Atomic claim: simultaneous runs with the same case/host/second cannot share output files.
+    $claim = Join-Path $outputRoot '.ir-run-id'
+    $claimStream = New-Object IO.FileStream ($claim, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        $claimBytes = [Text.Encoding]::UTF8.GetBytes($runId)
+        $claimStream.Write($claimBytes, 0, $claimBytes.Length)
+    }
+    finally { $claimStream.Dispose() }
 
     $toolMethods = @($tools.Tools | ForEach-Object {
             if ($_.PSObject.Properties['Method'] -and $_.Method) { [string]$_.Method }
@@ -118,6 +155,18 @@ function New-IRContext {
         CaseId        = $CaseId
         RunId         = $runId
         HostName      = $hostName
+        Operator      = $Operator
+        Profile       = $CollectionProfile
+        HostRole      = $(if ($Precheck) { $Precheck.Environment.HostRole } else { 'Unknown' })
+        Precheck      = $Precheck
+        ScriptVersion = '1.3.0-skylogis'
+        EndTime_UTC   = ''
+        SystemInfo    = $null
+        MemoryReason  = ''
+        CollectionStatus = 'FAILED'
+        ExitCode      = 1
+        RequiredEvidence = @()
+        DisabledModules = @()
         StartTime     = $start
         StartTime_UTC = ConvertTo-IRUtcString -DateTime $start
         Config        = $collect
@@ -279,6 +328,14 @@ function ConvertTo-IRLongPath {
     return '\\?\' + $Path
 }
 
+# Purpose: strip an extended filesystem prefix for stable relative-path and acquisition metadata.
+function ConvertFrom-IRLongPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if ($Path.StartsWith('\\?\UNC\')) { return '\\' + $Path.Substring(8) }
+    if ($Path.StartsWith('\\?\')) { return $Path.Substring(4) }
+    return $Path
+}
+
 <#
 .SYNOPSIS
     결과 루트 기준 상대 경로를 전체 경로로 바꾼다.
@@ -409,8 +466,8 @@ function Get-IRTargetUser {
             finally { $sub.Dispose() }
             if ([string]::IsNullOrWhiteSpace($raw)) { continue }
             $path = [Environment]::ExpandEnvironmentVariables($raw).TrimEnd('\')
-            $parent = Split-Path -Path $path -Parent
-            if ($parent -ine $profilesDir) { continue }
+            # Registered domain/local profiles may reside outside ProfilesDirectory.
+            if ($sid -match '^S-1-5-(18|19|20)$') { continue }
             $key = $path.ToLowerInvariant()
             if ($registered.ContainsKey($key)) { continue }
             $registered[$key] = [pscustomobject]@{ Sid = $sid; Path = $path }
@@ -682,19 +739,99 @@ function Export-IRJson {
 
 #endregion
 
+# Purpose: write a report CSV with an explicit schema (no collection-data suffix columns).
+function Export-IRReportCsv {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$RelativePath,
+        [Parameter(Mandatory = $true)][string[]]$Columns,
+        [AllowEmptyCollection()][object[]]$Rows = @())
+    $full = Resolve-IROutputPath -RelativePath $RelativePath
+    [void][IO.Directory]::CreateDirectory((ConvertTo-IRLongPath (Split-Path -Path $full -Parent)))
+    $writer = New-Object IO.StreamWriter ((ConvertTo-IRLongPath $full), $false, (New-Object Text.UTF8Encoding $true))
+    try {
+        $writer.NewLine = "`r`n"
+        $writer.WriteLine(((@($Columns | ForEach-Object { ConvertTo-IRCsvField -Value $_ -Column '' })) -join ','))
+        foreach ($row in $Rows) {
+            $fields = foreach ($column in $Columns) { ConvertTo-IRCsvField -Value (Get-IRRowValue -Row $row -Name $column) -Column $column }
+            $writer.WriteLine(($fields -join ','))
+        }
+    }
+    finally { $writer.Dispose() }
+    return $full
+}
+
+# Purpose: save command transcripts, summaries and ADS bytes only inside the active output root.
+function Export-IRText {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$RelativePath,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text)
+    $full = Resolve-IROutputPath -RelativePath $RelativePath
+    [void][IO.Directory]::CreateDirectory((ConvertTo-IRLongPath (Split-Path -Path $full -Parent)))
+    [IO.File]::WriteAllText((ConvertTo-IRLongPath -Path $full), $Text, (New-Object Text.UTF8Encoding $true))
+    return $full
+}
+
+<#
+.SYNOPSIS
+    Hash the acquired file bytes through a streaming read; return size and uppercase SHA256.
+#>
+function Get-IRFileDigest {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $stream = $null; $algorithm = $null
+    try {
+        $stream = New-Object IO.FileStream ((ConvertTo-IRLongPath -Path $Path), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        $size = $stream.Length
+        $algorithm = [Security.Cryptography.SHA256]::Create()
+        $hash = ([BitConverter]::ToString($algorithm.ComputeHash($stream))).Replace('-', '')
+        return [pscustomobject]@{ SizeBytes = $size; SHA256 = $hash }
+    }
+    finally { if ($stream) { $stream.Dispose() }; if ($algorithm) { $algorithm.Dispose() } }
+}
+
 #region 파일 복사
 
 # 목적: 공유 읽기로 원본을 열어 대상에 새 파일로 복사한다(대상이 있으면 실패).
 # 입력: 원본·대상 전체 경로. 출력: {Success, ErrorCode, Message}.
+# Windows PowerShell/.NET Framework rejects ADS colon paths in FileStream.
+# Read only the named stream through the provider; never decode/re-encode its bytes.
+function Read-IRZoneIdentifierBytes {
+    param([string]$Source, [ValidateRange(1,1048576)][long]$MaxBytes = 1MB)
+    $arguments = @{LiteralPath=$Source;Stream='Zone.Identifier';ReadCount=0;TotalCount=($MaxBytes+1);ErrorAction='Stop'}
+    if ($PSVersionTable.PSVersion.Major -ge 6) { $arguments.AsByteStream=$true }
+    else { $arguments.Encoding='Byte' }
+    [byte[]]$bytes = Get-Content @arguments
+    if ($null -eq $bytes) { $bytes = [byte[]]@() }
+    if ($bytes.Length -gt $MaxBytes) { throw 'Zone.Identifier exceeds the configured copy byte limit.' }
+    return ,$bytes
+}
+
 function Copy-IRFileStream {
-    param([string]$Source, [string]$Destination)
+    param([string]$Source, [string]$Destination, [long]$MaxBytes = 0)
     $in = $null; $out = $null; $created = $false
     try {
         $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
-        $in = New-Object IO.FileStream ((ConvertTo-IRLongPath -Path $Source), [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+        if ($env:OS -eq 'Windows_NT' -and $Source.EndsWith(':Zone.Identifier', [StringComparison]::OrdinalIgnoreCase)) {
+            $zoneLimit = if ($MaxBytes -gt 0) { [Math]::Min($MaxBytes,[long]1MB) } else { [long]1MB }
+            $zoneSource = $Source.Substring(0, $Source.Length-':Zone.Identifier'.Length)
+            [byte[]]$zoneBytes = Read-IRZoneIdentifierBytes -Source $zoneSource -MaxBytes $zoneLimit
+            $in = New-Object IO.MemoryStream (,$zoneBytes)
+        } else {
+            $in = New-Object IO.FileStream ((ConvertTo-IRLongPath -Path $Source), [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+        }
         $out = New-Object IO.FileStream ((ConvertTo-IRLongPath -Path $Destination), [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
         $created = $true
-        $in.CopyTo($out)
+        if ($MaxBytes -gt 0) {
+            if ($in.Length -gt $MaxBytes) { throw 'Source exceeds the configured copy byte limit.' }
+            $buffer = New-Object byte[] 65536
+            [long]$total = 0
+            while (($read = $in.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $total += $read
+                if ($total -gt $MaxBytes) { throw 'Source grew beyond the configured copy byte limit.' }
+                $out.Write($buffer, 0, $read)
+            }
+        }
+        else { $in.CopyTo($out) }
         return [pscustomobject]@{ Success = $true; ErrorCode = ''; Message = '' }
     }
     catch {
@@ -702,7 +839,7 @@ function Copy-IRFileStream {
         if ($ex.InnerException) { $ex = $ex.InnerException }
         if ($out) { $out.Dispose(); $out = $null }
         if ($created) { try { [IO.File]::Delete((ConvertTo-IRLongPath -Path $Destination)) } catch { Write-Verbose '부분 복사 파일 삭제 실패' } }
-        return [pscustomobject]@{ Success = $false; ErrorCode = (Get-IRErrorCode -ErrorRecord $ex); Message = $ex.Message }
+        return [pscustomobject]@{ Success = $false; ErrorCode = (Get-IRErrorCode -ErrorRecord $_); Message = $ex.Message }
     }
     finally {
         if ($out) { $out.Dispose() }
@@ -763,7 +900,8 @@ function Copy-IRFile {
         [Parameter(Mandatory = $true)][string]$RelativeDestination,
         [Parameter(Mandatory = $true)][ValidatePattern('^(FR|TR)-\d{2}$')][string]$ItemId,
         [string]$OriginalName,
-        [ValidateSet('FileCopyFirst', 'RawCopyFirst')][string]$Mode = 'FileCopyFirst'
+        [ValidateSet('FileCopyFirst', 'RawCopyFirst')][string]$Mode = 'FileCopyFirst',
+        [ValidateRange(0, [long]::MaxValue)][long]$MaxBytes = 0
     )
     if (-not $PSBoundParameters.ContainsKey('OriginalName')) { $OriginalName = Split-Path -Path $SourcePath -Leaf }
     $result = [pscustomobject]@{
@@ -780,17 +918,16 @@ function Copy-IRFile {
             return $result
         }
 
-        if ($Mode -eq 'FileCopyFirst' -and -not [IO.File]::Exists((ConvertTo-IRLongPath -Path $SourcePath))) {
-            $result.ErrorCode = 'NotFound'; $result.Message = "원본 파일이 없습니다: $SourcePath"
-            return $result
-        }
+        # Open the source to distinguish access denied from missing; File.Exists hides both as false.
 
         $order = if ($Mode -eq 'FileCopyFirst') { @('FileCopy', 'RawCopy') } else { @('RawCopy', 'FileCopy') }
         $messages = New-Object System.Collections.Generic.List[string]
         $codes = New-Object System.Collections.Generic.List[string]
         for ($i = 0; $i -lt $order.Count; $i++) {
             $method = $order[$i]
-            $r = if ($method -eq 'FileCopy') { Copy-IRFileStream -Source $SourcePath -Destination $dest } else { Copy-IRFileRaw -Source $SourcePath -Destination $dest }
+            $r = if ($method -eq 'FileCopy') { Copy-IRFileStream -Source $SourcePath -Destination $dest -MaxBytes $MaxBytes }
+            elseif ($MaxBytes -gt 0) { [pscustomobject]@{ Success = $false; ErrorCode = 'NotSupported'; Message = 'RawCopy cannot enforce a live byte limit; bounded scenario copy skipped fallback. Acquire locked evidence from the separate disk image.' } }
+            else { Copy-IRFileRaw -Source $SourcePath -Destination $dest }
             if ($r.Success) {
                 $result.Success = $true; $result.Method = $method; $result.UsedFallback = ($i -gt 0)
                 $result.ErrorCode = ''; $result.Message = ($messages -join ' / ')
@@ -1246,9 +1383,9 @@ function Invoke-IRCollectionItem {
 Export-ModuleMember -Function @(
     'Get-IRConfig', 'New-IRContext', 'Get-IRContext',
     'ConvertTo-IRUtcString', 'Get-IRUtcNow', 'ConvertTo-IRLocalString', 'ConvertTo-IRDateTime',
-    'ConvertTo-IRLongPath', 'Resolve-IROutputPath', 'New-IROutputDirectory', 'Get-IRUserFolderName',
+    'ConvertTo-IRLongPath', 'ConvertFrom-IRLongPath', 'Resolve-IROutputPath', 'New-IROutputDirectory', 'Get-IRUserFolderName',
     'Get-IRTargetUser',
-    'Export-IRCsv', 'Export-IRJson',
+    'Export-IRCsv', 'Export-IRJson', 'Export-IRReportCsv', 'Export-IRText', 'Get-IRFileDigest',
     'Copy-IRFile', 'Save-IRRegistryHive',
     'ConvertTo-IRJsonArray', 'ConvertTo-IRRegistryString', 'Get-IRRegistryValue', 'Get-IRRegistrySubKeyName',
     'Get-IRErrorCode', 'Join-IRErrorReason', 'Resolve-IRItemStatus', 'Invoke-IRCollectionItem'

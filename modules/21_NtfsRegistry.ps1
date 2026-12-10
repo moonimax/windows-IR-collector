@@ -31,7 +31,6 @@
 function Get-NRTargetVolume {
     param([pscustomobject]$Context)
     $outputRoot = [IO.Path]::GetPathRoot([string]$Context.OutputRoot)
-    $systemRoot = $env:SystemDrive.TrimEnd('\') + '\'
 
     # 후보: {Root, IsReady, Format, Message}
     $candidates = New-Object System.Collections.Generic.List[object]
@@ -69,7 +68,7 @@ function Get-NRTargetVolume {
 
     $result = New-Object System.Collections.Generic.List[object]
     foreach ($c in ($candidates | Sort-Object Root)) {
-        if ($outputRoot -and $c.Root -ieq $outputRoot -and $c.Root -ine $systemRoot) {
+        if ($outputRoot -and $c.Root -ieq $outputRoot) {
             Write-Verbose ('결과 저장 드라이브라 제외: {0}' -f $c.Root)
             continue
         }

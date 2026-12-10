@@ -105,7 +105,7 @@ function Get-IRTool {
         Name = $(if ($PSCmdlet.ParameterSetName -eq 'ByName') { $Name } else { '' })
         Version = ''; Role = $(if ($PSCmdlet.ParameterSetName -eq 'ByRole') { $Role } else { '' })
         Method = ''; FileName = ''; FullPath = ''; Sha256 = ''; Arguments = @()
-        Registered = $false; Exists = $false
+        Registered = $false; Exists = $false; SuccessExitCode = 0
     }
     if ($null -eq $script:ToolState) { return $result }
 
@@ -118,6 +118,7 @@ function Get-IRTool {
     $result.Version = [string](Get-ToolField -Entry $entry -Name 'Version')
     $result.Role = [string](Get-ToolField -Entry $entry -Name 'Role')
     $result.Method = [string](Get-ToolField -Entry $entry -Name 'Method')
+    $result.SuccessExitCode = [int](Get-ToolField -Entry $entry -Name 'SuccessExitCode')
     $result.FileName = $fileName
     $result.Sha256 = [string](Get-ToolField -Entry $entry -Name 'Sha256')
     $argTemplate = Get-ToolField -Entry $entry -Name 'Arguments'
@@ -205,7 +206,7 @@ function Add-ToolUsage {
 .OUTPUTS
     {Executed, ExitCode, StdOut, StdErr, TimedOut, ToolName, Version, Sha256, StartTime_UTC, EndTime_UTC, ErrorCode, Message}.
     실행 전 단계 실패: Executed=$false. 미등록 → ErrorCode 'NotSupported', 파일 없음·해시 불일치·템플릿 오류 → 'QueryFailed'.
-    실행 후 종료 코드가 0이 아니거나 시간 초과: Executed=$true, ErrorCode 'QueryFailed', Message에 종료 코드와 오류 출력.
+    실행 후 종료 코드가 도구의 SuccessExitCode(기본 0)와 다르거나 시간 초과: Executed=$true, ErrorCode 'QueryFailed', Message에 종료 코드와 오류 출력.
     예외 없음.
 #>
 function Invoke-IRTool {
@@ -262,6 +263,8 @@ function Invoke-IRTool {
     }
 
     $process = $null
+    $driverLock = $null
+    $ownsDriverLock = $false
     try {
         $psi = New-Object Diagnostics.ProcessStartInfo
         $psi.FileName = $tool.FullPath
@@ -274,6 +277,18 @@ function Invoke-IRTool {
         $psi.StandardOutputEncoding = $oem
         $psi.StandardErrorEncoding = $oem
         $psi.WorkingDirectory = $script:ToolState.WorkingDirectory
+        if ($tool.Role -eq 'MemoryAcquisition') {
+            # Concurrent captures would start and stop the same kernel driver service.
+            $driverLock = New-Object Threading.Mutex($false, 'Global\SkyLogisIRWinPmemCapture')
+            try { $ownsDriverLock = $driverLock.WaitOne(0) }
+            catch [Threading.AbandonedMutexException] { $ownsDriverLock = $true }
+            if (-not $ownsDriverLock) { throw 'Another collector is acquiring physical memory on this host.' }
+            # WinPmem extracts its kernel driver here before the Service Control Manager loads it.
+            $driverTemp = Join-Path ([Environment]::GetFolderPath('Windows')) 'Temp'
+            if (-not [IO.Directory]::Exists($driverTemp)) { throw 'Windows driver temporary directory is unavailable.' }
+            $psi.EnvironmentVariables['TEMP'] = $driverTemp
+            $psi.EnvironmentVariables['TMP'] = $driverTemp
+        }
 
         Add-ToolUsage -Tool $tool -Sha256 $hash.Actual -Verified $true
         $result.StartTime_UTC = Get-ToolUtcNow
@@ -301,7 +316,7 @@ function Invoke-IRTool {
             $result.ErrorCode = 'QueryFailed'
             $result.Message = ('{0} 시간 초과({1}초)로 종료함' -f $tool.Name, $TimeoutSeconds)
         }
-        elseif ($result.ExitCode -ne 0) {
+        elseif ($result.ExitCode -ne $tool.SuccessExitCode) {
             $err = ([string]$result.StdErr).Trim()
             if (-not $err) { $err = ([string]$result.StdOut).Trim() }
             if ($err.Length -gt 500) { $err = $err.Substring(0, 500) + '...' }
@@ -316,6 +331,8 @@ function Invoke-IRTool {
     }
     finally {
         if ($process) { $process.Dispose() }
+        if ($ownsDriverLock) { $driverLock.ReleaseMutex() }
+        if ($driverLock) { $driverLock.Dispose() }
     }
     return $result
 }

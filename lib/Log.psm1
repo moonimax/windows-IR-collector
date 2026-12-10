@@ -41,6 +41,7 @@ function Add-LogLine {
     }
     catch {
         Write-Warning ("로그 기록 실패: {0} ({1})" -f $Path, $_.Exception.Message)
+        if ($script:LogState) { $script:LogState.WriteFailures++ }
         return $false
     }
 }
@@ -89,6 +90,8 @@ function Initialize-IRLog {
 
     $methods = @($script:BaseMethods) + @($ExtraMethods | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     $script:LogState = [pscustomobject]@{
+        Closed          = $false
+        WriteFailures   = 0
         OutputRoot      = $OutputRoot
         CollectionPath  = $collectionPath
         AcquisitionPath = $acquisitionPath
@@ -119,6 +122,7 @@ function Write-IRCollectionLog {
         [AllowEmptyString()][string]$OutputFile = ''
     )
     if ($null -eq $script:LogState) { throw 'Initialize-IRLog를 먼저 호출하세요.' }
+    if ($script:LogState.Closed) { throw 'Collection logs are sealed for hashing.' }
     Assert-LogRelativePath -Path $OutputFile -Name 'OutputFile'
 
     $line = ConvertTo-LogCsvLine -Values @($ItemId, $ItemName, $Source, $StartTime_UTC, $EndTime_UTC, $Status, $RecordCount, $Reason, $OutputFile)
@@ -145,6 +149,7 @@ function Write-IRAcquisitionLog {
         [Parameter(Mandatory = $true)][ValidatePattern('^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$')][string]$AcquiredTime_UTC
     )
     if ($null -eq $script:LogState) { throw 'Initialize-IRLog를 먼저 호출하세요.' }
+    if ($script:LogState.Closed) { throw 'Collection logs are sealed for hashing.' }
     if ($script:LogState.Methods -notcontains $Method) {
         throw ("허용되지 않은 Method: {0} (허용: {1})" -f $Method, ($script:LogState.Methods -join ', '))
     }
@@ -154,4 +159,12 @@ function Write-IRAcquisitionLog {
     [void](Add-LogLine -Path $script:LogState.AcquisitionPath -Line $line)
 }
 
-Export-ModuleMember -Function Initialize-IRLog, Write-IRCollectionLog, Write-IRAcquisitionLog
+# Seal logs before hashing; a lost log write prevents a false integrity-complete result.
+function Complete-IRLog {
+    [CmdletBinding()]
+    param()
+    if ($null -eq $script:LogState) { throw 'Initialize-IRLog must run first.' }
+    if ($script:LogState.WriteFailures -gt 0) { throw 'Log writes failed; collection cannot be finalized as complete.' }
+    $script:LogState.Closed = $true
+}
+Export-ModuleMember -Function Initialize-IRLog, Write-IRCollectionLog, Write-IRAcquisitionLog, Complete-IRLog

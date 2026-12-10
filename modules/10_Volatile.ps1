@@ -38,7 +38,16 @@ function Export-IRVolatileCsv {
             throw "Export-IRCsv returned an unexpected result for $RelativePath."
         }
         if ([IO.File]::Exists($path)) {
-            [IO.File]::Replace($temporaryPath, $path, [NullString]::Value)
+            try { [IO.File]::Replace($temporaryPath, $path, [NullString]::Value) }
+            catch [IO.IOException] {
+                # HGFS may not support ReplaceFile; both files belong to this new run.
+                [IO.File]::Delete($path)
+                [IO.File]::Move($temporaryPath, $path)
+            }
+            catch [PlatformNotSupportedException] {
+                [IO.File]::Delete($path)
+                [IO.File]::Move($temporaryPath, $path)
+            }
         }
         else {
             [IO.File]::Move($temporaryPath, $path)
@@ -313,6 +322,16 @@ function Write-IRVolatileResult {
     }
 }
 
+# Empty LinkLayerAddress is valid on interfaces without link-layer addresses.
+# A missing property still means the query did not supply required evidence.
+function Test-IRVolatileRequiredMissing {
+    param([string]$ItemName, [string]$Column, $Record, $Value)
+    if (-not [string]::IsNullOrEmpty($Value)) { return $false }
+    if ($ItemName -eq 'arp' -and $Column -eq 'MACAddress' -and
+        $null -ne $Record.PSObject.Properties['LinkLayerAddress']) { return $false }
+    return $true
+}
+
 # Collect FR-02 into an existing case directory and pass records to the shared writers.
 function Invoke-IRVolatile {
     [CmdletBinding()]
@@ -395,12 +414,16 @@ function Invoke-IRVolatile {
                         $numericType = [string]$row.RecordType
                         if ($recordTypes.ContainsKey($numericType)) { $row.RecordType = $recordTypes[$numericType] }
                     }
+                    if ($item.Name -eq 'arp' -and [string]::IsNullOrEmpty($row.MACAddress) -and
+                        $null -ne $record.PSObject.Properties['LinkLayerAddress']) {
+                        $missing = @($missing) + 'NotApplicable: MACAddress (empty LinkLayerAddress reported by provider)'
+                    }
                     $row.ObservedTime_UTC = $observed.ToString($timeFormat, [Globalization.CultureInfo]::InvariantCulture)
                     $issues = @(
                         if ($record.PSObject.Properties['ErrorReason'] -and $record.ErrorReason) { $record.ErrorReason -split '; ' }
                         $missing
                         foreach ($column in $required) {
-                            if ([string]::IsNullOrEmpty($row[$column])) {
+                            if (Test-IRVolatileRequiredMissing -ItemName $item.Name -Column $column -Record $record -Value $row[$column]) {
                                 "QueryFailed: $column"
                                 $partial = $true
                             }
@@ -489,6 +512,31 @@ function Invoke-IRVolatile {
                 Write-IRVolatileResult -Capture $socket
             }
             $pendingSockets.Clear()
+        }
+    }
+    if ($context.Config.PSObject.Properties['VolatileText'] -and $context.Config.VolatileText.Enabled) { Invoke-IRVolatileText }
+
+}
+
+# E3 command cross-checks. Built-in Windows executables only; errors do not stop other queries.
+function Invoke-IRVolatileText {
+    foreach ($command in @(
+        @{Name='netstat';Command='netstat -ano';Executable='netstat.exe';Arguments=@('-ano')},
+        @{Name='tasklist';Command='tasklist /v';Executable='tasklist.exe';Arguments=@('/v')},
+        @{Name='get_process';Command='Get-Process';Executable='';Arguments=@()}
+    )) {
+        Invoke-IRCollectionItem -ItemId 'FR-02' -ItemName ($command.Name+'_txt') -Source $command.Command -ScriptBlock {
+            $relative='10_volatile\'+$command.Name+'.txt'
+            $observed=Get-IRUtcNow
+            if ($command.Executable) {
+                $exe=Join-Path $env:SystemRoot ('System32\'+$command.Executable)
+                $arguments=$command.Arguments
+                $output=(& $exe @arguments 2>&1 | Out-String -Width 4096)
+                if ($LASTEXITCODE -ne 0) {throw ($command.Command+' exit='+$LASTEXITCODE+' / '+$output)}
+            } else {$output=Get-Process -ErrorAction Stop | Out-String -Width 4096}
+            [void](Export-IRText -RelativePath $relative -Text ('Command: '+$command.Command+"`r`nObservedTime_UTC: "+$observed+"`r`n"+$output))
+            Write-IRAcquisitionLog -ItemId 'FR-02' -SourcePath $command.Command -OriginalName ($command.Name+'.txt') -OutputFile $relative -Method Query -Status SUCCESS -AcquiredTime_UTC (Get-IRUtcNow)
+            @{Status='SUCCESS';RecordCount=1;OutputFile=$relative}
         }
     }
 }

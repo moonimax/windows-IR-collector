@@ -15,3 +15,8 @@ samples/**
 !samples/**/*.csv
 !samples/**/*.json
 !samples/**/80_report/*.txt
+
+# Local validation runtime and harmless fixtures (never evidence)
+tests/.runtime/
+tests/.work/
+StartupProfileData*
