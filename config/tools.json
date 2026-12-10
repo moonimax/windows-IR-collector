@@ -1,4 +1,4 @@
-{
+﻿{
   "Tools": [
     {
       "Name": "RawCopy",
@@ -43,7 +43,6 @@
       "UsedBy": ["FR-03"],
       "Role": "MemoryAcquisition",
       "Method": "WinPmem",
-      "SuccessExitCode": 1,
       "Arguments": ["{Output}"],
       "KnownIssues": [
         "Defender·백신 탐지 또는 HVCI(메모리 무결성) 활성 환경에서 드라이버 로드 실패 가능",

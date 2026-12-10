@@ -9,7 +9,7 @@
     수집 항목
       system\  prefetch, pca, amcache, srum, usb(setupapi)
       users\   browser(Edge·Chrome·Firefox), lnk, jumplist, recycle_bin, zone_identifier.csv
-      레지스트리 원본 하이브는 모듈 21에서 확보한다. 값 해석용 CSV를 생성하지 않는다.
+      registry_values\*.csv는 collect.json RegistryValues.Enabled=false이므로 수집하지 않는다.
 #>
 
 #region 공통
@@ -235,15 +235,12 @@ function Invoke-ACPcaCollection {
     $src = Join-Path $WindowsDir 'appcompat\pca'
     $outDir = Join-Path (Get-ACModuleDir) 'system\pca'
     Invoke-IRCollectionItem -ItemId (Get-ACItemId) -ItemName 'pca' -Source $src -ScriptBlock {
-        $pathState = Get-ACPathState -Path $src -Directory
-        if ($pathState -eq 'Missing') {
-            if ($Build -gt 0 -and $Build -lt 22621) {
-                return @{ Status = 'UNSUPPORTED'; RecordCount = 0; Reason = ('NotSupported: modern PCA files absent on OS build {0}' -f $Build) }
-            }
+        if ($Build -gt 0 -and $Build -lt 22621) {
+            return @{ Status = 'UNSUPPORTED'; RecordCount = 0; Reason = ('NotSupported: OS build {0} (PCA requires 22621 or later)' -f $Build) }
+        }
+        if ((Get-ACPathState -Path $src -Directory) -eq 'Missing') {
             return @{ Status = 'ABSENT'; RecordCount = 0; Reason = 'TargetAbsent: PCA folder not found' }
         }
-        if ($pathState -ne 'Present') { throw ('PCA path unreadable: ' + $pathState) }
-        # Prefer actual feature presence even on backported or customized Windows builds.
         $files = foreach ($n in 'PcaAppLaunchDic.txt', 'PcaGeneralDb0.txt', 'PcaGeneralDb1.txt') {
             New-ACFileEntry -SourcePath (Join-Path $src $n) -FileName $n -Optional
         }

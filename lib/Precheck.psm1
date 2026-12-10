@@ -1,164 +1,208 @@
 ﻿#Requires -Version 5.1
-# Read-only checks; the write probe stays inside the explicit output directory.
+<#
+    Precheck.psm1
+    수집 전 점검(TR-02): 관리자 권한, OS 빌드(23H2·24H2 x64), PowerShell 64비트, 저장 경로,
+    시스템 드라이브 저장 여부, 가용 공간(물리 메모리 크기 이상).
+    점검은 결과 루트를 만들기 전에 하므로 결과만 돌려주고, 로그 기록은 결과 루트를 만든 뒤
+    Write-IRPrecheckLog로 한다(Log.psm1 필요).
+    대상 시스템에 파일을 쓰지 않는다. 쓰기 시험은 OutputPath 안에서만 하고 바로 지운다.
+#>
+
 Set-StrictMode -Version 2.0
-$script:SupportedBuilds = @{19045='Windows 10 22H2';20348='Windows Server 2022';22631='Windows 11 23H2';26100='Windows 11 24H2'}
-function Get-PrecheckUtcNow { [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ',[Globalization.CultureInfo]::InvariantCulture) }
-# Build a check result before the case directory exists.
+
+$script:SupportedBuilds = @{ 22631 = '23H2'; 26100 = '24H2' }
+$script:Invariant = [Globalization.CultureInfo]::InvariantCulture
+
+# 목적: 현재 시각을 UTC 문자열로(Common.psm1보다 먼저 쓰일 수 있어 내부에 둔다).
+function Get-PrecheckUtcNow {
+    return [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fff', $script:Invariant) + 'Z'
+}
+
+# 목적: 점검 결과 한 건을 만든다.
+# 입력: 점검 이름, 출처, 통과 여부, 조치(Stop/Warn/SkipMemory, 통과하면 None으로 바뀜), 상세, 시작 시각.
+# 출력: 결과 객체.
 function ConvertTo-PrecheckResult {
-    param([string]$Check,[string]$Source,[bool]$Passed,[string]$Action,[string]$Detail,[string]$Start)
-    if ($Passed) { $Action='None' }
-    [pscustomobject]@{Check=$Check;Source=$Source;Passed=$Passed;Action=$Action;Detail=$Detail;StartTime_UTC=$Start;EndTime_UTC=(Get-PrecheckUtcNow)}
-}
-# Resolve an elevated-session mapped drive; never map a drive or supply credentials.
-function Get-IRNetworkOutputPath {
-    [CmdletBinding()]
-    param([Parameter(Mandatory=$true)][string]$Path)
-    if ($Path.StartsWith('\\') -and -not $Path.StartsWith('\\?\') -and -not $Path.StartsWith('\\.\')) { return $Path }
-    if ($Path -match '^([A-Za-z]):\\') {
-        $drive=Get-CimInstance -ClassName Win32_LogicalDisk -Filter ("DeviceID='{0}:'" -f $Matches[1]) -ErrorAction Stop
-        if ($drive -and [int]$drive.DriveType -eq 4 -and $drive.ProviderName) { return ([string]$drive.ProviderName).TrimEnd('\')+$Path.Substring(2) }
+    param([string]$Check, [string]$Source, [bool]$Passed, [string]$Action, [string]$Detail, [string]$Start)
+    if ($Passed) { $Action = 'None' }
+    return [pscustomobject]@{
+        Check         = $Check
+        Source        = $Source
+        Passed        = $Passed
+        Action        = $Action
+        Detail        = $Detail
+        StartTime_UTC = $Start
+        EndTime_UTC   = (Get-PrecheckUtcNow)
     }
-    return ''
 }
-# UNC/HGFS free space, null means unknown rather than zero bytes.
-function Get-IROutputFreeSpace {
-    [CmdletBinding()]
-    param([Parameter(Mandatory=$true)][string]$Path)
-    if (-not ('IRCollector.DiskSpace' -as [type])) {
-        # Reflection.Emit avoids Windows PowerShell CodeDOM temporary source files on the VM disk.
-        $name=New-Object Reflection.AssemblyName ('IRCollectorNative'+[guid]::NewGuid().ToString('N'))
-        $assembly=if ($PSVersionTable.PSEdition -eq 'Desktop') {
-            [AppDomain]::CurrentDomain.DefineDynamicAssembly($name,[Reflection.Emit.AssemblyBuilderAccess]::Run)
-        } else {[Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly($name,[Reflection.Emit.AssemblyBuilderAccess]::Run)}
-        $module=$assembly.DefineDynamicModule('Native')
-        $builder=$module.DefineType('IRCollector.DiskSpace',[Reflection.TypeAttributes]'Public,Abstract,Sealed')
-        $parameters=[Type[]]@([string],[UInt64].MakeByRefType(),[UInt64].MakeByRefType(),[UInt64].MakeByRefType())
-        $method=$builder.DefinePInvokeMethod('GetDiskFreeSpaceEx','kernel32.dll',[Reflection.MethodAttributes]'Public,Static,PinvokeImpl',[Reflection.CallingConventions]::Standard,[bool],$parameters,[Runtime.InteropServices.CallingConvention]::Winapi,[Runtime.InteropServices.CharSet]::Unicode)
-        $method.SetImplementationFlags([Reflection.MethodImplAttributes]::PreserveSig)
-        [void]$builder.CreateType()
-    }
-    [UInt64]$available=0;[UInt64]$total=0;[UInt64]$free=0
-    if ([IRCollector.DiskSpace]::GetDiskFreeSpaceEx($Path.TrimEnd('\')+'\',[ref]$available,[ref]$total,[ref]$free)) { return $available }
-    return $null
+
+# 목적: 바이트 수를 읽기 쉬운 GB 문자열로.
+function Format-PrecheckSize {
+    param([double]$Bytes)
+    return ('{0:N1} GB' -f ($Bytes / 1GB))
 }
-# Return fatal/warning results without running tools, changing policies or creating a case.
+
+<#
+.SYNOPSIS
+    수집 전 점검을 모두 실행한다. 예외를 던지지 않는다.
+.PARAMETER OutputPath
+    -OutputPath로 받은 저장 위치.
+.OUTPUTS
+    {CanContinue, SkipMemory, Results}.
+    CanContinue=$false: 중단 조건(관리자 권한 없음, 32비트 PowerShell, 저장 경로 없음·쓰기 불가)에 해당.
+    SkipMemory=$true: 가용 공간이 물리 메모리보다 작거나 확인할 수 없음(메모리 수집만 건너뜀).
+    Results: [{Check, Source, Passed, Action, Detail, StartTime_UTC, EndTime_UTC}]
+      Action: None(통과), Stop(중단), Warn(경고 후 진행), SkipMemory(메모리 수집만 건너뜀).
+#>
 function Test-IRPrerequisite {
     [CmdletBinding()]
-    param([Parameter(Mandatory=$true)][AllowEmptyString()][string]$OutputPath,
-        [Alias('Profile')][ValidateSet('Default','PC','DC')][string]$CollectionProfile='Default',
-        [object]$Config,[object]$ToolsConfig,[string]$RepoRoot='')
-    $results=New-Object System.Collections.Generic.List[object]
-    $environment=[pscustomobject]@{HostRole='Unknown';OS=$null;ComputerSystem=$null;IsDomainController=$false}
-    $memoryEnabled=$true;$networkRequired=$CollectionProfile -ne 'Default';$minimumFree=[long]1GB
-    if ($Config) {
-        $memoryEnabled=[bool]$Config.Modules.'30_Memory'
-        if ($Config.PSObject.Properties['Output']) { $networkRequired=[bool]$Config.Output.RequireNetworkPath;$minimumFree=[long]$Config.Output.MinimumFreeBytes }
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$OutputPath)
+
+    $results = New-Object System.Collections.Generic.List[object]
+
+    # 1. 관리자 권한(권한 상승된 토큰인지)
+    $start = Get-PrecheckUtcNow
+    try {
+        $principal = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
+        $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        $detail = if ($isAdmin) { 'elevated administrator' } else { '관리자 권한으로 실행되지 않았습니다(권한 상승 필요).' }
+        $results.Add((ConvertTo-PrecheckResult -Check 'admin' -Source 'WindowsPrincipal' -Passed $isAdmin -Action 'Stop' -Detail $detail -Start $start))
     }
-    $start=Get-PrecheckUtcNow
+    catch {
+        $results.Add((ConvertTo-PrecheckResult -Check 'admin' -Source 'WindowsPrincipal' -Passed $false -Action 'Stop' -Detail ('권한 확인 실패: ' + $_.Exception.Message) -Start $start))
+    }
+
+    # 2. OS 빌드(23H2 22631, 24H2 26100, x64)
+    $start = Get-PrecheckUtcNow
+    $cvSource = 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
     try {
-        $principal=New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
-        $admin=$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-        $results.Add((ConvertTo-PrecheckResult 'admin' 'WindowsPrincipal' $admin 'Stop' 'Elevated administrator token required.' $start))
-    } catch { $results.Add((ConvertTo-PrecheckResult 'admin' 'WindowsPrincipal' $false 'Stop' $_.Exception.Message $start)) }
-    $start=Get-PrecheckUtcNow
-    $engineOk=[Environment]::Is64BitProcess -and $PSVersionTable.PSEdition -eq 'Desktop' -and $PSVersionTable.PSVersion.Major -eq 5 -and $PSVersionTable.PSVersion.Minor -eq 1
-    $results.Add((ConvertTo-PrecheckResult 'powershell_x64' 'PSVersionTable / Environment' $engineOk 'Stop' 'Requires 64-bit Windows PowerShell 5.1 Desktop (not pwsh or x86).' $start))
-    $start=Get-PrecheckUtcNow
-    try {
-        $os=Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
-        $cs=Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
-        $environment.OS=$os;$environment.ComputerSystem=$cs
-        $build=[int]$os.BuildNumber;$server=[int]$os.ProductType -ne 1
-        $architecture=[Environment]::Is64BitOperatingSystem -and $env:PROCESSOR_ARCHITECTURE -eq 'AMD64'
-        $results.Add((ConvertTo-PrecheckResult 'os_x64' 'CIM / PROCESSOR_ARCHITECTURE' $architecture 'Stop' ([string]$os.OSArchitecture+' / '+$env:PROCESSOR_ARCHITECTURE) $start))
-        $supported=$script:SupportedBuilds.ContainsKey($build) -and (($build -eq 20348 -and $server) -or ($build -ne 20348 -and -not $server))
-        $results.Add((ConvertTo-PrecheckResult 'os_build' 'Win32_OperatingSystem' $supported 'Warn' ('{0}; build={1}; ProductType={2}' -f $os.Caption,$build,$os.ProductType) $start))
-        $roleDc=[int]$cs.DomainRole -in 4,5;$productDc=[int]$os.ProductType -eq 2
-        $ntds=Get-Service -Name NTDS -ErrorAction SilentlyContinue
-        $environment.IsDomainController=$roleDc -and $productDc
-        $environment.HostRole=if ($environment.IsDomainController) {'DC'} elseif ($server) {'Server'} else {'PC'}
-        $match=($roleDc -eq $productDc) -and ($CollectionProfile -eq 'Default' -or ($CollectionProfile -eq 'DC' -and $environment.IsDomainController -and $null -ne $ntds) -or ($CollectionProfile -eq 'PC' -and -not $server -and -not $roleDc))
-        $results.Add((ConvertTo-PrecheckResult 'host_role' 'DomainRole / ProductType / NTDS' $match 'Stop' ('Profile={0}; actual={1}; DomainRole={2}; NTDS present={3}' -f $CollectionProfile,$environment.HostRole,$cs.DomainRole,($null -ne $ntds)) $start))
-    } catch { $results.Add((ConvertTo-PrecheckResult 'host_role' 'CIM' $false 'Stop' $_.Exception.Message $start)) }
-    $pathOk=$false;$fullPath='';$start=Get-PrecheckUtcNow
-    try {
-        if ([string]::IsNullOrWhiteSpace($OutputPath) -or -not [IO.Path]::IsPathRooted($OutputPath) -or $OutputPath -notmatch '^(\\\\[^\\]+\\[^\\]+|[A-Za-z]:\\)') { throw 'OutputPath must be an absolute filesystem path.' }
-        $fullPath=[IO.Path]::GetFullPath($OutputPath)
-        if ($RepoRoot) {
-            $repo=[IO.Path]::GetFullPath($RepoRoot).TrimEnd('\')
-            if ($fullPath.TrimEnd('\') -ieq $repo -or $fullPath.StartsWith($repo+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'OutputPath must be separate from the read-only collector directory.' }
-        }
-        $networkPath=Get-IRNetworkOutputPath -Path $fullPath
-        if ($networkRequired -and -not $networkPath) { throw 'PC/DC output requires an existing UNC share or mapped network drive visible to this elevated session. No local fallback.' }
-        if ($networkPath -match '^\\\\([^\\]+)\\') {
-            if ($Matches[1] -in @($env:COMPUTERNAME,'localhost','127.0.0.1','::1','.','?')) { throw 'A share on the evidence source host is not external collection media.' }
-        }
-        if (-not [IO.Directory]::Exists($fullPath)) { throw "OutputPath is unavailable: $fullPath" }
-        $probe=Join-Path $fullPath ('.irprecheck_{0}.tmp' -f [guid]::NewGuid().ToString('N'))
-        $moved=$probe+'.moved';$stream=$null;$created=$false
+        $cv = Get-ItemProperty -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+        $build = [int]$cv.CurrentBuildNumber
+        $ubrProp = $cv.PSObject.Properties['UBR']
+        $ubr = if ($ubrProp) { [string]$ubrProp.Value } else { '' }
+        $dvProp = $cv.PSObject.Properties['DisplayVersion']
+        $displayVersion = if ($dvProp) { [string]$dvProp.Value } else { '' }
+        $is64 = [Environment]::Is64BitOperatingSystem
+        $supported = $script:SupportedBuilds.ContainsKey($build) -and $is64
+        $desc = 'build {0}.{1} ({2}, {3})' -f $build, $ubr, $displayVersion, $(if ($is64) { 'x64' } else { 'x86' })
+        $detail = if ($supported) { $desc } else { '지원 대상(23H2 22631, 24H2 26100, x64)이 아닙니다: ' + $desc }
+        $results.Add((ConvertTo-PrecheckResult -Check 'os_build' -Source $cvSource -Passed $supported -Action 'Warn' -Detail $detail -Start $start))
+    }
+    catch {
+        $results.Add((ConvertTo-PrecheckResult -Check 'os_build' -Source $cvSource -Passed $false -Action 'Warn' -Detail ('OS 빌드 확인 실패: ' + $_.Exception.Message) -Start $start))
+    }
+
+    # 3. PowerShell 64비트 프로세스: 32비트면 System32 경로가 SysWOW64로 바뀌어 잘못된 자료를 정상인 것처럼 수집하게 되므로 중단한다.
+    $start = Get-PrecheckUtcNow
+    $is64Process = [Environment]::Is64BitProcess
+    $ps64 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $detail = if ($is64Process) { '64-bit PowerShell' } else { "32비트 PowerShell에서 실행 중입니다(System32 경로가 SysWOW64로 바뀜). 64비트 PowerShell로 다시 실행하세요: $ps64" }
+    $results.Add((ConvertTo-PrecheckResult -Check 'powershell_x64' -Source 'Environment.Is64BitProcess' -Passed $is64Process -Action 'Stop' -Detail $detail -Start $start))
+
+    # 4. 저장 경로: 전체 경로, 존재, 쓰기 가능
+    $start = Get-PrecheckUtcNow
+    $pathOk = $false
+    $fullPath = ''
+    if ([string]::IsNullOrWhiteSpace($OutputPath) -or -not [IO.Path]::IsPathRooted($OutputPath)) {
+        $results.Add((ConvertTo-PrecheckResult -Check 'output_path' -Source $OutputPath -Passed $false -Action 'Stop' -Detail "OutputPath는 전체 경로여야 합니다: '$OutputPath'" -Start $start))
+    }
+    else {
         try {
-            $stream=New-Object IO.FileStream ($probe,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-            $created=$true;$stream.WriteByte(0);$stream.Dispose();$stream=$null
-            [IO.File]::Move($probe,$moved);[IO.File]::Delete($moved)
-        } finally {
-            if ($stream) {$stream.Dispose()}
-            if ($created) { if ([IO.File]::Exists($probe)) {[IO.File]::Delete($probe)};if ([IO.File]::Exists($moved)) {[IO.File]::Delete($moved)} }
-        }
-        $pathOk=$true
-        $results.Add((ConvertTo-PrecheckResult 'output_path' $fullPath $true 'Stop' 'Create/write/move/delete probe passed in explicit output only.' $start))
-    } catch { $results.Add((ConvertTo-PrecheckResult 'output_path' $OutputPath $false 'Stop' $_.Exception.Message $start)) }
-    if ($pathOk) {
-        $start=Get-PrecheckUtcNow
-        $onSystem=[IO.Path]::GetPathRoot($fullPath) -ieq ($env:SystemDrive.TrimEnd('\')+'\')
-        $action=if ($CollectionProfile -eq 'Default') {'Warn'} else {'Stop'}
-        $results.Add((ConvertTo-PrecheckResult 'system_drive' $fullPath (-not $onSystem) $action 'Use external output media; system disk writes contaminate evidence.' $start))
-        try {
-            $free=Get-IROutputFreeSpace -Path $fullPath
-            if ($null -eq $free) { throw 'Provider free space unknown; reserve host capacity manually. No local staging/fallback.' }
-            $results.Add((ConvertTo-PrecheckResult 'free_space' $fullPath ($free -ge $minimumFree) 'Stop' ('Available={0}; minimum non-memory reserve={1}; USN logical size may need much more.' -f $free,$minimumFree) $start))
-            if ($memoryEnabled) {
-                $ram=[long]$environment.ComputerSystem.TotalPhysicalMemory
-                $results.Add((ConvertTo-PrecheckResult 'memory_space' $fullPath ($ram -gt 0 -and $free -ge ($ram+[long]2GB)) 'SkipMemory' 'WinPmem needs RAM plus 2 GiB or more; other collection continues.' $start))
+            $fullPath = [IO.Path]::GetFullPath($OutputPath)
+            if (-not [IO.Directory]::Exists($fullPath)) {
+                $results.Add((ConvertTo-PrecheckResult -Check 'output_path' -Source $fullPath -Passed $false -Action 'Stop' -Detail "OutputPath 폴더가 없습니다: $fullPath" -Start $start))
             }
-        } catch {
-            $action=if ($memoryEnabled) {'SkipMemory'} else {'Warn'}
-            $results.Add((ConvertTo-PrecheckResult 'free_space' $fullPath $false $action $_.Exception.Message $start))
+            else {
+                $probe = Join-Path $fullPath ('.irprecheck_{0}.tmp' -f ([guid]::NewGuid().ToString('N')))
+                $fs = $null
+                try {
+                    $fs = New-Object IO.FileStream ($probe, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+                    $fs.WriteByte(0)
+                    $pathOk = $true
+                }
+                finally {
+                    if ($fs) { $fs.Dispose() }
+                }
+                $results.Add((ConvertTo-PrecheckResult -Check 'output_path' -Source $fullPath -Passed $true -Action 'Stop' -Detail 'writable' -Start $start))
+            }
+        }
+        catch {
+            $results.Add((ConvertTo-PrecheckResult -Check 'output_path' -Source $OutputPath -Passed $false -Action 'Stop' -Detail ('OutputPath에 쓸 수 없습니다: ' + $_.Exception.Message) -Start $start))
         }
     }
-    if ($ToolsConfig -and $RepoRoot) {
-        $roles=@()
-        if (-not $Config -or $Config.Modules.'21_NtfsRegistry' -or $Config.Modules.'22_Activity') { $roles+='RawFileCopy','RawFileCopyAllAttr' }
-        if ($memoryEnabled) {$roles+='MemoryAcquisition'}
-        foreach ($role in $roles) {
-            $start=Get-PrecheckUtcNow
-            try {
-                $tool=@($ToolsConfig.Tools | Where-Object {$_.Role -eq $role})
-                if ($tool.Count -ne 1) { throw "Expected one approved tools.json entry: $role" }
-                $entry=$tool[0]
-                if ([string]$entry.FileName -ne [IO.Path]::GetFileName([string]$entry.FileName)) { throw 'Tool filename must not contain a path.' }
-                $path=Join-Path (Join-Path $RepoRoot 'tools\bin') ([string]$entry.FileName)
-                $check=Test-IRToolHash -Path $path -Expected ([string]$entry.Sha256)
-                $detail='Role={0}; expected={1}; actual={2}; {3}. Unavailable tools will not execute; other evidence continues.' -f $role,$check.Expected,$check.Actual,$check.Message
-                $results.Add((ConvertTo-PrecheckResult ('tool_'+$role) $path $check.Match 'Warn' $detail $start))
-            } catch { $results.Add((ConvertTo-PrecheckResult ('tool_'+$role) $role $false 'Warn' $_.Exception.Message $start)) }
+
+    if ($pathOk) {
+        # 5. 시스템 드라이브 저장 여부(Q9: 외부 매체 저장 원칙)
+        $start = Get-PrecheckUtcNow
+        $root = [IO.Path]::GetPathRoot($fullPath)
+        $sysRoot = $env:SystemDrive.TrimEnd('\') + '\'
+        $onSystem = ($root -ieq $sysRoot)
+        $detail = if ($onSystem) { "저장 경로가 시스템 드라이브($sysRoot)입니다. 외부 매체 저장이 원칙입니다(발주처 Q9)." } else { "output root $root" }
+        $results.Add((ConvertTo-PrecheckResult -Check 'system_drive' -Source $fullPath -Passed (-not $onSystem) -Action 'Warn' -Detail $detail -Start $start))
+
+        # 6. 가용 공간 >= 물리 메모리
+        $start = Get-PrecheckUtcNow
+        try {
+            $ram = [double](Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory
+            $free = $null
+            try { $free = [double](New-Object IO.DriveInfo ($root)).AvailableFreeSpace } catch { $free = $null }
+            if ($null -eq $free) {
+                $detail = '가용 공간을 확인할 수 없습니다(물리 메모리 {0}). 메모리 수집을 건너뜁니다.' -f (Format-PrecheckSize -Bytes $ram)
+                $results.Add((ConvertTo-PrecheckResult -Check 'free_space' -Source $root -Passed $false -Action 'SkipMemory' -Detail $detail -Start $start))
+            }
+            else {
+                $enough = ($free -ge $ram)
+                $detail = 'free {0} / physical memory {1}' -f (Format-PrecheckSize -Bytes $free), (Format-PrecheckSize -Bytes $ram)
+                if (-not $enough) { $detail = '가용 공간이 물리 메모리보다 작습니다. 메모리 수집을 건너뜁니다: ' + $detail }
+                $results.Add((ConvertTo-PrecheckResult -Check 'free_space' -Source $root -Passed $enough -Action 'SkipMemory' -Detail $detail -Start $start))
+            }
+        }
+        catch {
+            $results.Add((ConvertTo-PrecheckResult -Check 'free_space' -Source $root -Passed $false -Action 'SkipMemory' -Detail ('가용 공간 확인 실패, 메모리 수집을 건너뜁니다: ' + $_.Exception.Message) -Start $start))
         }
     }
-    $all=$results.ToArray()
-    [pscustomobject]@{CanContinue=(-not [bool]@($all | Where-Object {-not $_.Passed -and $_.Action -eq 'Stop'}).Count)
-        SkipMemory=([bool]@($all | Where-Object {-not $_.Passed -and $_.Action -eq 'SkipMemory'}).Count);Results=$all;Environment=$environment}
+
+    $all = $results.ToArray()
+    return [pscustomobject]@{
+        CanContinue = -not ($all | Where-Object { -not $_.Passed -and $_.Action -eq 'Stop' })
+        SkipMemory  = [bool]($all | Where-Object { -not $_.Passed -and $_.Action -eq 'SkipMemory' })
+        Results     = $all
+    }
 }
-# Preserve the existing six statuses and precheck reason prefixes.
+
+<#
+.SYNOPSIS
+    점검 결과를 collection_log에 TR-02 행으로 남긴다(결과 루트와 로그를 만든 뒤 호출).
+.DESCRIPTION
+    ItemName: precheck_<점검 이름>.
+    Status·Reason:
+      통과                          SUCCESS,     Reason 빈 값
+      경고(Warn, SkipMemory)        SUCCESS,     'WARNING: ...' 또는 'SKIP MEMORY: ...' (점검은 정상 종료, 수집 계속)
+      OS 빌드 미지원                UNSUPPORTED, 'WARNING: ...'
+      중단(Stop)                    FAILED,      'STOP: ...'
+    80번 summary는 Reason 접두사로 경고·중단을 골라 맨 위에 표시한다.
+.PARAMETER Precheck
+    Test-IRPrerequisite 결과.
+.OUTPUTS
+    없음. Log.psm1이 없으면 예외(호출 순서 오류).
+#>
 function Write-IRPrecheckLog {
     [CmdletBinding()]
-    param([Parameter(Mandatory=$true)][object]$Precheck)
-    $labels=@{Stop='STOP';Warn='WARNING';SkipMemory='SKIP MEMORY';None=''}
+    param([Parameter(Mandatory = $true)][object]$Precheck)
+    if (-not (Get-Command -Name 'Write-IRCollectionLog' -ErrorAction SilentlyContinue)) {
+        throw 'Log.psm1을 먼저 불러오세요. 순서: Log.psm1 → Tools.psm1 → Common.psm1 → Precheck.psm1'
+    }
+    $label = @{ Stop = 'STOP'; Warn = 'WARNING'; SkipMemory = 'SKIP MEMORY'; None = '' }
     foreach ($r in $Precheck.Results) {
-        $status='SUCCESS';$reason=''
-        if (-not $r.Passed) {
-            if ($r.Action -eq 'Stop') {$status='FAILED'} elseif ($r.Check -eq 'os_build') {$status='UNSUPPORTED'}
-            $reason='{0}: {1}' -f $labels[$r.Action],$r.Detail
+        if ($r.Passed) { $status = 'SUCCESS'; $reason = '' }
+        else {
+            if ($r.Action -eq 'Stop') { $status = 'FAILED' }
+            elseif ($r.Check -eq 'os_build') { $status = 'UNSUPPORTED' }
+            else { $status = 'SUCCESS' }
+            $reason = '{0}: {1}' -f $label[$r.Action], $r.Detail
         }
-        Write-IRCollectionLog -ItemId 'TR-02' -ItemName ('precheck_'+$r.Check) -Source $r.Source -StartTime_UTC $r.StartTime_UTC -EndTime_UTC $r.EndTime_UTC -Status $status -RecordCount 0 -Reason $reason
+        Write-IRCollectionLog -ItemId 'TR-02' -ItemName ('precheck_' + $r.Check) -Source $r.Source `
+            -StartTime_UTC $r.StartTime_UTC -EndTime_UTC $r.EndTime_UTC -Status $status -RecordCount 0 -Reason $reason
     }
 }
-Export-ModuleMember -Function Test-IRPrerequisite,Write-IRPrecheckLog,Get-IRNetworkOutputPath,Get-IROutputFreeSpace
+
+Export-ModuleMember -Function Test-IRPrerequisite, Write-IRPrecheckLog

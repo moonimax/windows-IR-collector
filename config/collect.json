@@ -1,25 +1,11 @@
-{
-  "Volumes": {
-    "Mode": "AllFixed"
-  },
-  "Users": {
-    "Exclude": [
-      "Default",
-      "Default User",
-      "Public",
-      "All Users"
-    ]
-  },
-  "Browsers": [
-    "Edge",
-    "Chrome",
-    "Firefox"
-  ],
+﻿{
+  "Volumes": { "Mode": "AllFixed" },
+  "Users": { "Exclude": ["Default", "Default User", "Public", "All Users"] },
+  "Browsers": ["Edge", "Chrome", "Firefox"],
   "EventChannels": [
     "System",
     "Security",
     "Application",
-    "Microsoft-Windows-Sysmon/Operational",
     "Microsoft-Windows-Windows Defender/Operational",
     "Windows PowerShell",
     "Microsoft-Windows-PowerShell/Operational",
@@ -27,25 +13,16 @@
     "Microsoft-Windows-WMI-Activity/Operational",
     "Microsoft-Windows-Windows Firewall With Advanced Security/Firewall"
   ],
-  "RecycleBin": {
-    "CollectRFiles": false
-  },
+  "RecycleBin": { "CollectRFiles": false },
   "ZoneIdentifier": {
-    "Folders": [
-      "Downloads",
-      "Desktop",
-      "Documents"
-    ],
+    "Folders": ["Downloads", "Desktop", "Documents"],
     "Recurse": true,
     "IncludeOneDrive": true,
     "MaxFiles": 50000
   },
-  "PowerShellHistory": {
-    "Enabled": true
-  },
-  "SetupApi": {
-    "IncludeRotated": true
-  },
+  "PowerShellHistory": { "Enabled": true },
+  "SetupApi": { "IncludeRotated": true },
+  "RegistryValues": { "Enabled": false },
   "Modules": {
     "00_Case": true,
     "10_Volatile": true,
@@ -53,78 +30,6 @@
     "21_NtfsRegistry": true,
     "22_Activity": true,
     "30_Memory": true,
-    "80_Report": true,
-    "23_ScenarioArtifacts": false
-  },
-  "VolatileText": {
-    "Enabled": true
-  },
-  "Output": {
-    "RequireNetworkPath": false,
-    "MinimumFreeBytes": 1073741824
-  },
-  "Memory": {
-    "ExternalAcquisition": false,
-    "Reason": "Live physical memory acquisition with WinPmem"
-  },
-  "RequiredEvidence": [
-    "Security",
-    "System",
-    "Application",
-    "Microsoft-Windows-Sysmon/Operational",
-    "Microsoft-Windows-PowerShell/Operational",
-    "Windows PowerShell",
-    "processes",
-    "tcp_connections",
-    "udp_endpoints",
-    "MFT.bin",
-    "SYSTEM",
-    "SOFTWARE",
-    "LogFile.bin",
-    "UsnJrnl_J.bin",
-    "UsnJrnl_Max.bin",
-    "Secure_SDS.bin",
-    "SAM",
-    "SECURITY",
-    "DEFAULT",
-    "netstat_txt",
-    "tasklist_txt",
-    "get_process_txt"
-  ],
-  "ScenarioArtifacts": {
-    "MaxFiles": 5000,
-    "MaxScannedEntries": 25000,
-    "MaxDepth": 16,
-    "MaxFileBytes": 8589934592,
-    "MaxTotalBytes": 34359738368,
-    "Targets": []
-  },
-  "EvidenceConditions": [
-    {
-      "Name": "amcache_main",
-      "Kind": "File",
-      "Required": true,
-      "ItemId": "FR-06",
-      "LogItemPattern": "amcache",
-      "OutputPattern": "22_activity\\system\\amcache\\Amcache.hve"
-    },
-    {
-      "Name": "ntuser_main_per_user",
-      "Kind": "File",
-      "Required": true,
-      "ItemId": "FR-05",
-      "LogItemPattern": "NTUSER.DAT (*)",
-      "SourcePattern": "*\\NTUSER.DAT",
-      "OutputPattern": "21_ntfs_registry\\users\\*\\NTUSER.DAT"
-    },
-    {
-      "Name": "usrclass_main_per_user",
-      "Kind": "File",
-      "Required": true,
-      "ItemId": "FR-05",
-      "LogItemPattern": "UsrClass.dat (*)",
-      "SourcePattern": "*\\UsrClass.dat",
-      "OutputPattern": "21_ntfs_registry\\users\\*\\UsrClass.dat"
-    }
-  ]
+    "80_Report": true
+  }
 }

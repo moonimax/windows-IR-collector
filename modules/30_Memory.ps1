@@ -96,17 +96,12 @@ function Get-IRMemoryExpectedSize {
     param(
         [AllowEmptyString()][string]$ToolOutput = ''
     )
-    $count = [regex]::Match($ToolOutput, '(?m)^\s*(\d+) memory ranges:\s*$')
-    $ranges = [regex]::Matches($ToolOutput, 'Start 0x([0-9A-Fa-f]+) - Length 0x([0-9A-Fa-f]+)')
-    if (-not $count.Success -or $ranges.Count -eq 0 -or $ranges.Count -ne [long]$count.Groups[1].Value) { return 0 }
-    $end = [long]0
-    foreach ($range in $ranges) {
-        $start = [Convert]::ToInt64($range.Groups[1].Value, 16)
-        $length = [Convert]::ToInt64($range.Groups[2].Value, 16)
-        if ($start -lt $end -or $length -le 0) { return 0 }
-        $end = $start + $length
+    $max = [long]0
+    foreach ($m in [regex]::Matches($ToolOutput, 'Start 0x([0-9A-Fa-f]+) - Length 0x([0-9A-Fa-f]+)')) {
+        $end = [Convert]::ToInt64($m.Groups[1].Value, 16) + [Convert]::ToInt64($m.Groups[2].Value, 16)
+        if ($end -gt $max) { $max = $end }
     }
-    return $end
+    return $max
 }
 
 # 목적: docs/output-structure.md 규격(9개 키)에 맞는 memory_meta.json 객체를 생성한다.
@@ -311,27 +306,31 @@ function Invoke-IRMemory {
         else {
             $recordCount = 1
             $outputFile = $imageRelPath
-            $toolText = [string]$toolResult.StdOut + "`n" + [string]$toolResult.StdErr
-            $expectedBytes = Get-IRMemoryExpectedSize -ToolOutput $toolText
-            $sizeText = ('size {0:N0} / expected {1:N0} bytes (memory ranges)' -f $fileSize, $expectedBytes)
+            # 기대 크기: 도구가 보고한 메모리 구간의 끝 주소. 구간 목록을 못 읽으면 RAM 크기를 대체 기준으로 쓴다.
+            $expectedBytes = Get-IRMemoryExpectedSize -ToolOutput ([string]$toolResult.StdOut + "`n" + [string]$toolResult.StdErr)
+            $basis = 'memory ranges'
+            if ($expectedBytes -le 0) {
+                $expectedBytes = $ramBytes
+                $basis = 'physical memory, 구간 목록 없음'
+            }
+            $sizeText = ('size {0:N0} / expected {1:N0} bytes ({2})' -f $fileSize, $expectedBytes, $basis)
 
             if ($toolResult.TimedOut) {
                 $status = 'PARTIAL'
                 $reason = ('{0}, 중단본, {1}' -f $exitText, $sizeText)
             }
-            elseif ($toolResult.ErrorCode -or $toolResult.ExitCode -ne $tool.SuccessExitCode -or
-                $toolText -match 'failed to (seek|read|write)|padding went terribly wrong') {
+            elseif ($toolResult.ExitCode -ne 0) {
+                # exit≠0의 의미(성공 시 1 반환 여부)를 확인하기 전까지는 크기가 맞아도 미완료로 둔다.
                 $status = 'PARTIAL'
                 $reason = ('{0}, {1} (출력: {2})' -f $exitText, $sizeText, $toolOutputRelPath)
             }
-            elseif ($expectedBytes -le 0 -or $fileSize -ne $expectedBytes) {
+            elseif ($expectedBytes -le 0 -or $fileSize -lt $expectedBytes) {
                 $status = 'PARTIAL'
-                $reason = ('이미지 크기 불일치 또는 구간 목록 확인 불가: {0}' -f $sizeText)
+                $reason = ('이미지 크기 부족 또는 확인 불가: {0}' -f $sizeText)
             }
             else {
                 $status = 'SUCCESS'
                 $completed = $true
-                $reason = $sizeText
             }
         }
 
